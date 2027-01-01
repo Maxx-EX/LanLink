@@ -11,8 +11,8 @@ android {
         applicationId = "com.lanlink.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.12.0"
+        versionCode = 15
+        versionName = "1.12.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")

@@ -1,10 +1,10 @@
 {
-  "versionCode": 14,
-  "versionName": "1.12.0",
+  "versionCode": 15,
+  "versionName": "1.12.1",
   "url": "https://github.com/Maxx-EX/LanLink/releases/latest/download/LanLink.apk",
   "alt": [
-    "https://aka.doubaocdn.com/s/cafVBn9fy0"
+    "https://aka.doubaocdn.com/s/IBupwG0Tok"
   ],
   "size": 2181277,
-  "notes": "传输加密（可选口令，AES-256-CTR，每条连接独立密钥，断点续传照样能续）· 口令不一致直接报错不静默降级 · 口令框可开可关"
+  "notes": "传输加密（可选口令，AES-256-CTR，每连接独立密钥，链路口令不上网，断点续传照样能续）· 口令不一致直接报错不静默降级 · 更新检查不再被 CDN 过期缓存骗（低于本机版本直接跳过，加 GitHub API 兜底）"
 }

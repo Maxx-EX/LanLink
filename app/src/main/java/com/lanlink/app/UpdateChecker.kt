@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.util.Base64
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -44,7 +45,9 @@ object UpdateChecker {
         "https://fastly.jsdelivr.net/gh/Maxx-EX/LanLink@main/update.json",
         "https://gcore.jsdelivr.net/gh/Maxx-EX/LanLink@main/update.json",
         "https://raw.gitmirror.com/Maxx-EX/LanLink/main/update.json",
-        "https://ghproxy.net/https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.json"
+        "https://ghproxy.net/https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.json",
+        // 最后兜底：GitHub API 不经过 CDN 缓存，返回的是 JSON 包装（content 为 base64）
+        "https://api.github.com/repos/Maxx-EX/LanLink/contents/update.json?ref=main"
     )
 
     /** 安装包固定下载地址：GitHub Release 里永远放同名资产，链接不随版本变 */
@@ -106,6 +109,7 @@ object UpdateChecker {
         val sources = manifestUrls(ctx)
         var lastErr: Throwable? = null
         var sawBadBody = false
+        var sawStale = false
         for (src in sources) {
             val body = try {
                 httpGet(src).trim()
@@ -113,49 +117,69 @@ object UpdateChecker {
                 lastErr = t
                 continue
             }
-            // 关键校验：只把真正的 JSON 对象当清单。某个源返回了网页、APK 二进制
-            // （PK 开头）或空内容时直接跳过，换下一个源，而不是拿去解析报
-            // "Value PK of type String cannot be converted to JSONObject"。
-            if (!body.startsWith("{") || !body.endsWith("}")) {
-                sawBadBody = true
-                continue
-            }
-            val o = try {
-                JSONObject(body)
-            } catch (t: Throwable) {
-                sawBadBody = true
-                lastErr = t
-                continue
-            }
-            val vc = o.optInt("versionCode", 0)
-            val vn = o.optString("versionName", "")
-            if (vc <= 0 || vn.isBlank()) {
-                sawBadBody = true
-                continue
-            }
-            val url = o.optString("url", "")
-            val alts = ArrayList<String>()
-            o.optJSONArray("alt")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val u = arr.optString(i, "")
-                    if (u.startsWith("http")) alts.add(u)
+            var info = parseManifest(body)
+            if (info == null && body.contains("\"encoding\"")) {
+                /* GitHub API 的 contents 接口：真清单在 content 字段里（base64） */
+                try {
+                    val b64 = JSONObject(body).optString("content", "")
+                    if (b64.isNotEmpty()) {
+                        val raw = String(
+                            Base64.decode(b64.replace("\n", ""), Base64.DEFAULT),
+                            Charsets.UTF_8
+                        )
+                        info = parseManifest(raw)
+                    }
+                } catch (_: Throwable) {
+                    info = null
                 }
             }
-            return@withContext Info(
-                versionCode = vc,
-                versionName = vn,
-                url = if (url.startsWith("http")) url else FIXED_APK,
-                notes = o.optString("notes", ""),
-                size = o.optLong("size", 0L),
-                alts = alts
-            )
+            if (info == null) {
+                sawBadBody = true
+                continue
+            }
+            /* 版本比本机还低 = 这个源给的是过期缓存（CDN 常见），不能拿它当"最新"，
+             * 否则会提示用户"更新到更旧的版本"，或者干脆判断成已是最新。 */
+            if (info.versionCode < BuildConfig.VERSION_CODE) {
+                sawStale = true
+                continue
+            }
+            return@withContext info
         }
-        val msg = if (sawBadBody) {
-            "更新源返回的不是清单内容（可能被拦截或重定向），请检查网络后重试"
-        } else {
-            "所有更新源都连不上（" + (lastErr?.message ?: "网络不可用") + "），可稍后在 Wi-Fi 下重试"
+        val msg = when {
+            sawStale -> "更新源返回的是过期缓存，请稍后重试（或在菜单里换更新源）"
+            sawBadBody -> "更新源返回的不是清单内容（可能被拦截或重定向），请检查网络后重试"
+            else -> "所有更新源都连不上（" + (lastErr?.message ?: "网络不可用") + "），可稍后在 Wi-Fi 下重试"
         }
         throw IllegalStateException(msg)
+    }
+
+    /** 只认真正的清单对象：必须是合法 JSON 且带 versionCode / versionName */
+    private fun parseManifest(body: String): Info? {
+        if (!body.startsWith("{") || !body.endsWith("}")) return null
+        val o = try {
+            JSONObject(body)
+        } catch (_: Throwable) {
+            return null
+        }
+        val vc = o.optInt("versionCode", 0)
+        val vn = o.optString("versionName", "")
+        if (vc <= 0 || vn.isBlank()) return null
+        val url = o.optString("url", "")
+        val alts = ArrayList<String>()
+        o.optJSONArray("alt")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i, "")
+                if (u.startsWith("http")) alts.add(u)
+            }
+        }
+        return Info(
+            versionCode = vc,
+            versionName = vn,
+            url = if (url.startsWith("http")) url else FIXED_APK,
+            notes = o.optString("notes", ""),
+            size = o.optLong("size", 0L),
+            alts = alts
+        )
     }
 
     private fun httpGet(urlStr: String): String {
