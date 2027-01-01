@@ -139,7 +139,9 @@ object UpdateChecker {
     }
 
     private fun httpGet(urlStr: String): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        // 加个时间戳绕开 CDN 缓存：否则刚发版时可能读到几分钟前的旧清单
+        val busted = urlStr + (if (urlStr.contains("?")) "&" else "?") + "_=" + System.currentTimeMillis()
+        val conn = (URL(busted).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
             readTimeout = 10000
             instanceFollowRedirects = true
