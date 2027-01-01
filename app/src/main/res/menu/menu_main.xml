@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_add_device"
+        android:title="添加跨网设备"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_my_address"
+        android:title="我的连接地址"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_check_update"
+        android:title="检查更新"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_update_source"
+        android:title="更新源设置"
+        app:showAsAction="never" />
+</menu>

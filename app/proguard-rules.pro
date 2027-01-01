@@ -1,0 +1,2 @@
+-keep class com.lanlink.app.NativeBridge { *; }
+-keepclasseswithmembernames class * { native <methods>; }
