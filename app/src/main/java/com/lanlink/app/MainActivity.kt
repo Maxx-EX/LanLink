@@ -16,6 +16,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import android.widget.LinearLayout
 import android.provider.OpenableColumns
 import android.view.Gravity
@@ -511,16 +512,92 @@ class MainActivity : AppCompatActivity() {
     private fun onPeerClicked(peer: Peer) {
         MaterialAlertDialogBuilder(this)
             .setTitle(peer.name)
-            .setItems(arrayOf("发送文件", "发送文本")) { _, which ->
-                if (which == 0) {
-                    pendingPeer = peer
-                    pickFiles.launch(arrayOf("*/*"))
-                } else {
-                    pendingPeer = peer
-                    showTextDialog()
+            .setItems(arrayOf("发送文件", "发送文本", "浏览对方文件（下载）")) { _, which ->
+                when (which) {
+                    0 -> {
+                        pendingPeer = peer
+                        pickFiles.launch(arrayOf("*/*"))
+                    }
+                    1 -> {
+                        pendingPeer = peer
+                        showTextDialog()
+                    }
+                    else -> browsePeer(peer)
                 }
             }
             .show()
+    }
+
+    /** 读取对方接收目录的文件清单，选一个就从对方拉到本机 */
+    private fun browsePeer(peer: Peer) {
+        if (!NativeBridge.available) {
+            toast("原生内核未加载，无法浏览对方文件")
+            return
+        }
+        toast("正在读取对方文件…")
+        Thread {
+            val raw = try {
+                NativeBridge.nativeListDir(peer.ip, peer.port)
+            } catch (t: Throwable) {
+                "#ERR\t${t.message ?: "读取失败"}"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (raw == null || raw.startsWith("#ERR")) {
+                    val msg = raw?.removePrefix("#ERR\t") ?: "无法读取对方文件列表"
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("读取失败")
+                        .setMessage(msg)
+                        .setPositiveButton("知道了", null)
+                        .show()
+                    return@runOnUiThread
+                }
+                val rows = raw.split('\n')
+                    .filter { it.isNotBlank() }
+                    .mapNotNull { line ->
+                        val p = line.split('\t')
+                        val n = p.getOrNull(0) ?: return@mapNotNull null
+                        if (n.isBlank()) return@mapNotNull null
+                        Triple(n, p.getOrNull(1)?.toLongOrNull() ?: 0L, p.getOrNull(2)?.toLongOrNull() ?: 0L)
+                    }
+                if (rows.isEmpty()) {
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle(peer.name)
+                        .setMessage("对方接收目录里还没有文件。让对方先接收一次，或让对方从别处下载过，就能在这里看到。")
+                        .setPositiveButton("知道了", null)
+                        .show()
+                    return@runOnUiThread
+                }
+                val labels = rows.map { "${it.first}\n${formatSize(it.second)}" }.toTypedArray()
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("${peer.name} 的文件（${rows.size}）")
+                    .setItems(labels) { _, which ->
+                        val (name, size) = rows[which]
+                        startFetch(peer, name, size)
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }
+        }.start()
+    }
+
+    /** 从对方拉文件：先登记任务再交给原生线程，断线重试会接着写同一个 part */
+    private fun startFetch(peer: Peer, name: String, size: Long) {
+        val id = LanBus.nextTaskId()
+        val b64 = Base64.encodeToString(name.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        LanBus.upsertTask(Task(id = id, name = name, total = size, incoming = true))
+        selectTab(0)
+        val rc = try {
+            NativeBridge.nativeFetchFile(peer.ip, peer.port, b64, id)
+        } catch (t: Throwable) {
+            -99
+        }
+        if (rc != 0) {
+            LanBus.taskFailed(id, if (rc == -2) "线程创建失败" else "无法连接对方设备")
+            toast("下载启动失败")
+        } else {
+            toast("开始从 ${peer.name} 下载「$name」")
+        }
     }
 
     private fun choosePeer(onPick: (Peer) -> Unit) {

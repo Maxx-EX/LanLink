@@ -32,6 +32,12 @@ Version manifest: https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.
 - Manual start: auto-start can be switched off, then you open the receiving service yourself
 - Cross-subnet: add a peer by IP when broadcast cannot reach it
 
+**Pull from a peer**
+- Tap any device → **Browse peer files**: the list comes straight from that device's receiving folder
+- Pick a file and it is pulled to you — the peer only sends, you decide what to take
+- Resumable like a normal transfer: the partial file is kept and the next attempt continues from the last byte
+- Whole-file SHA-256 verified, same-name protection applies
+
 **Integrity**
 - Whole-file SHA-256 verified; a mismatch is discarded, never half-written into your library
 - Same-name files become `name (1).bin` — nothing is overwritten

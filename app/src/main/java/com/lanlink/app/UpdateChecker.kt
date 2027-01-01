@@ -41,7 +41,10 @@ object UpdateChecker {
     val FIXED_MANIFESTS = listOf(
         "https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.json",
         "https://cdn.jsdelivr.net/gh/Maxx-EX/LanLink@main/update.json",
-        "https://aka.doubaocdn.com/s/PsIPPTRG8D"
+        "https://fastly.jsdelivr.net/gh/Maxx-EX/LanLink@main/update.json",
+        "https://gcore.jsdelivr.net/gh/Maxx-EX/LanLink@main/update.json",
+        "https://raw.gitmirror.com/Maxx-EX/LanLink/main/update.json",
+        "https://ghproxy.net/https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.json"
     )
 
     /** 安装包固定下载地址：GitHub Release 里永远放同名资产，链接不随版本变 */
@@ -100,42 +103,59 @@ object UpdateChecker {
 
     /** 拉清单并解析；网络/格式错误抛异常，由调用方提示 */
     suspend fun fetch(ctx: Context): Info? = withContext(Dispatchers.IO) {
-        var raw: String? = null
-        var lastErr: Throwable? = null
         val sources = manifestUrls(ctx)
-        loop@ for (src in sources) {
-            for (attempt in 0 until 2) {
-                try {
-                    raw = httpGet(src)
-                    break@loop
-                } catch (t: Throwable) {
-                    lastErr = t
-                    if (attempt == 0) Thread.sleep(300)
+        var lastErr: Throwable? = null
+        var sawBadBody = false
+        for (src in sources) {
+            val body = try {
+                httpGet(src).trim()
+            } catch (t: Throwable) {
+                lastErr = t
+                continue
+            }
+            // 关键校验：只把真正的 JSON 对象当清单。某个源返回了网页、APK 二进制
+            // （PK 开头）或空内容时直接跳过，换下一个源，而不是拿去解析报
+            // "Value PK of type String cannot be converted to JSONObject"。
+            if (!body.startsWith("{") || !body.endsWith("}")) {
+                sawBadBody = true
+                continue
+            }
+            val o = try {
+                JSONObject(body)
+            } catch (t: Throwable) {
+                sawBadBody = true
+                lastErr = t
+                continue
+            }
+            val vc = o.optInt("versionCode", 0)
+            val vn = o.optString("versionName", "")
+            if (vc <= 0 || vn.isBlank()) {
+                sawBadBody = true
+                continue
+            }
+            val url = o.optString("url", "")
+            val alts = ArrayList<String>()
+            o.optJSONArray("alt")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i, "")
+                    if (u.startsWith("http")) alts.add(u)
                 }
             }
+            return@withContext Info(
+                versionCode = vc,
+                versionName = vn,
+                url = if (url.startsWith("http")) url else FIXED_APK,
+                notes = o.optString("notes", ""),
+                size = o.optLong("size", 0L),
+                alts = alts
+            )
         }
-        lastErr?.let { if (raw == null) throw it }
-        val body = raw ?: throw IllegalStateException("更新源无响应")
-        val o = JSONObject(body)
-        val vc = o.optInt("versionCode", 0)
-        val vn = o.optString("versionName", "")
-        val url = o.optString("url", "")
-        if (vc <= 0 || vn.isBlank()) return@withContext null
-        val alts = ArrayList<String>()
-        o.optJSONArray("alt")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val u = arr.optString(i, "")
-                if (u.startsWith("http")) alts.add(u)
-            }
+        val msg = if (sawBadBody) {
+            "更新源返回的不是清单内容（可能被拦截或重定向），请检查网络后重试"
+        } else {
+            "所有更新源都连不上（" + (lastErr?.message ?: "网络不可用") + "），可稍后在 Wi-Fi 下重试"
         }
-        Info(
-            versionCode = vc,
-            versionName = vn,
-            url = if (url.startsWith("http")) url else FIXED_APK,
-            notes = o.optString("notes", ""),
-            size = o.optLong("size", 0L),
-            alts = alts
-        )
+        throw IllegalStateException(msg)
     }
 
     private fun httpGet(urlStr: String): String {
@@ -152,7 +172,18 @@ object UpdateChecker {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
-            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            // 清单最多几 KB，读的时候也设上限：万一某个源把 2MB 的 APK 当清单吐出来，
+            // 不会把整个安装包读进内存再拿去解析。
+            val sb = StringBuilder()
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                val buf = CharArray(4096)
+                while (sb.length < 200_000) {
+                    val n = r.read(buf)
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                }
+            }
+            return sb.toString()
         } finally {
             conn.disconnect()
         }

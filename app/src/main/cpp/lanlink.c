@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1573,6 +1574,163 @@ static int handle_file(int fd, const char *b64name, int64_t size, const char *ke
     return 0;   /* 半途失败的连接已不可信，直接关闭，避免协议错位 */
 }
 
+/* ------------------------------------------------------------------ */
+/* 远程浏览 + 拉取（传输用的下载器）                                    */
+/* 对方在我这边点“浏览对方文件”时，把接收目录列表回给对方；             */
+/* 对方选中某个文件，就按偏移把数据发过去，对方落盘校验。               */
+/* ------------------------------------------------------------------ */
+
+static int name_is_safe(const char *n)
+{
+    if (!n || !*n) return 0;
+    if (strstr(n, "..")) return 0;
+    if (strchr(n, '/') || strchr(n, '\\')) return 0;
+    return 1;
+}
+
+/* LS <n> / ENT <b64名> <size> <mtime> × n / END */
+static void handle_list(int fd)
+{
+    DIR *d = opendir(g_save_dir);
+    if (!d) {
+        send_str(fd, "LS 0\nEND\n");
+        return;
+    }
+    struct dirent *e;
+    int count = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[768];
+        snprintf(p, sizeof(p), "%s/%s", g_save_dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (++count >= 2000) break;
+    }
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "LS %d\n", count);
+    send_str(fd, hdr);
+
+    rewinddir(d);
+    int sent = 0;
+    while (sent < count && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[768];
+        snprintf(p, sizeof(p), "%s/%s", g_save_dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char *b64 = b64_encode(e->d_name, strlen(e->d_name));
+        if (b64) {
+            size_t need = strlen(b64) + 96;
+            char *out = (char *)malloc(need);
+            if (out) {
+                snprintf(out, need, "ENT %s %lld %lld\n", b64,
+                         (long long)st.st_size, (long long)st.st_mtime);
+                send_str(fd, out);
+                free(out);
+            }
+            free(b64);
+        }
+        sent++;
+    }
+    closedir(d);
+    send_str(fd, "END\n");
+}
+
+/* GET <b64名> <off>  →  DATA <size> <off> + 剩余字节 + SHA <整文件hex> */
+static void handle_get(int fd, const char *b64name, int64_t off)
+{
+    size_t nlen = 0;
+    uint8_t *nb = b64_decode(b64name, &nlen);
+    if (!nb || nlen == 0) {
+        free(nb);
+        send_str(fd, "ERR 4 文件名无效\n");
+        return;
+    }
+    char fname[512];
+    size_t cp = nlen < sizeof(fname) - 1 ? nlen : sizeof(fname) - 1;
+    memcpy(fname, nb, cp);
+    fname[cp] = 0;
+    free(nb);
+    if (!name_is_safe(fname)) {
+        send_str(fd, "ERR 4 文件名无效\n");
+        return;
+    }
+
+    char path[768];
+    snprintf(path, sizeof(path), "%s/%s", g_save_dir, fname);
+    int rfd = open(path, O_RDONLY);
+    if (rfd < 0) {
+        send_str(fd, "ERR 4 文件已不存在\n");
+        return;
+    }
+    struct stat st;
+    if (fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(rfd);
+        send_str(fd, "ERR 4 不是普通文件\n");
+        return;
+    }
+    int64_t size = (int64_t)st.st_size;
+    if (off < 0 || off > size) off = 0;
+
+    /* 整文件哈希：对方断点续传时会先把本地已有部分算进哈希，所以这里给的
+     * 一定是整个文件的摘要，不管从哪个偏移开始发。 */
+    ll_sha256_ctx sha;
+    ll_sha256_init(&sha);
+    sha_feed_fd_range(rfd, 0, size, &sha);
+    uint8_t dig[32];
+    ll_sha256_final(&sha, dig);
+    char hex[65];
+    ll_sha256_hex(dig, hex);
+
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "DATA %lld %lld\n", (long long)size, (long long)off);
+    if (send_str(fd, hdr) != 0) {
+        close(rfd);
+        return;
+    }
+    if (lseek(rfd, off, SEEK_SET) != off) {
+        close(rfd);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc(IO_CHUNK);
+    if (!buf) {
+        close(rfd);
+        return;
+    }
+    int64_t left = size - off;
+    jlong id = task_new();
+    int64_t last = off;
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    int broken = 0;
+    while (left > 0) {
+        size_t want = left > IO_CHUNK ? IO_CHUNK : (size_t)left;
+        ssize_t r = read(rfd, buf, want);
+        if (r <= 0) { broken = 1; break; }
+        if (send_all(fd, buf, (size_t)r) != 0) { broken = 1; break; }
+        left -= r;
+        gettimeofday(&t1, NULL);
+        int64_t dt = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000;
+        if (dt >= 200) {
+            int64_t speed = dt > 0 ? (size - off - left - (last - off)) * 1000 / dt : 0;
+            cb_progress(id, size - left, size, speed > 0 ? speed : 0);
+            last = size - left;
+            t0 = t1;
+        }
+    }
+    free(buf);
+    close(rfd);
+    if (broken) {
+        task_done(id);
+        return;
+    }
+    char tail[96];
+    snprintf(tail, sizeof(tail), "SHA %s\n", hex);
+    send_str(fd, tail);
+    cb_progress(id, size, size, 0);
+    task_done(id);
+}
+
 static void server_conn_loop(int fd)
 {
     char *line = (char *)malloc(MAX_LINE);
@@ -1609,7 +1767,18 @@ static void server_conn_loop(int fd)
         if (r <= 0) break;
         idle_ms = 0;
 
-        if (strncmp(line, "FILE ", 5) == 0) {
+        if (strcmp(line, "LIST") == 0) {
+            handle_list(fd);
+        } else if (strncmp(line, "GET ", 4) == 0) {
+            char *gsave = NULL;
+            char *gb64 = strtok_r(line + 4, " ", &gsave);
+            char *goff = strtok_r(NULL, " ", &gsave);
+            if (!gb64) {
+                send_str(fd, "ERR 3 bad-get\n");
+                continue;
+            }
+            handle_get(fd, gb64, goff ? strtoll(goff, NULL, 10) : 0);
+        } else if (strncmp(line, "FILE ", 5) == 0) {
             char *save = NULL;
             char *b64name = strtok_r(line + 5, " ", &save);
             char *size_s = strtok_r(NULL, " ", &save);
@@ -2364,6 +2533,349 @@ Java_com_lanlink_app_NativeBridge_nativeStart(JNIEnv *env, jobject thiz,
     get_local_ip(ip, sizeof(ip));
     cb_server(1, ip, g_port, "ok");
     LOGI("server started on %s:%d", ip, g_port);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 客户端：列对方目录、从对方拉文件                                      */
+/* ------------------------------------------------------------------ */
+
+static int open_peer_conn(const char *ip, int port, char *err, size_t errsz)
+{
+    int fd = connect_timeout(ip, port, 5000, NULL);
+    if (fd < 0) {
+        snprintf(err, errsz, "无法连接对方设备");
+        return -1;
+    }
+    set_common_sockopt(fd);
+    if (handshake(fd, err, errsz) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* 把 b64 名字里的不安全字符去掉，用于 part 临时文件命名 */
+static void part_key_of(const char *b64name, char *out, size_t outsz)
+{
+    ll_sha256_ctx sha;
+    ll_sha256_init(&sha);
+    ll_sha256_update(&sha, b64name, strlen(b64name));
+    uint8_t dig[32];
+    ll_sha256_final(&sha, dig);
+    char hex[65];
+    ll_sha256_hex(dig, hex);
+    snprintf(out, outsz, "%.16s", hex);
+}
+
+/* 返回列表文本：每行 name<TAB>size<TAB>mtime；失败返回 #ERR<TAB>原因 */
+static char *list_dir_impl(const char *ip, int port)
+{
+    char err[256] = {0};
+    int fd = open_peer_conn(ip, port, err, sizeof(err));
+    if (fd < 0) {
+        size_t need = strlen(err) + 8;
+        char *o = (char *)malloc(need);
+        if (o) snprintf(o, need, "#ERR\t%s", err);
+        return o;
+    }
+    if (send_str(fd, "LIST\n") != 0) {
+        close(fd);
+        return strdup("#ERR\t发送失败");
+    }
+    char line[1024];
+    if (read_line(fd, line, sizeof(line)) <= 0 || strncmp(line, "LS ", 3) != 0) {
+        close(fd);
+        return strdup("#ERR\t对方未响应");
+    }
+    int n = atoi(line + 3);
+    if (n < 0) n = 0;
+    if (n > 2000) n = 2000;
+
+    size_t cap = 256 + (size_t)n * 320;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        close(fd);
+        return NULL;
+    }
+    size_t used = 0;
+    out[0] = 0;
+    for (int i = 0; i < n; i++) {
+        int r = read_line(fd, line, sizeof(line));
+        if (r <= 0) break;
+        if (strncmp(line, "ENT ", 4) != 0) break;
+        char *sv = NULL;
+        char *b64 = strtok_r(line + 4, " ", &sv);
+        char *sz = strtok_r(NULL, " ", &sv);
+        char *mt = strtok_r(NULL, " ", &sv);
+        if (!b64) continue;
+        size_t nlen = 0;
+        uint8_t *nb = b64_decode(b64, &nlen);
+        if (!nb || nlen == 0) {
+            free(nb);
+            continue;
+        }
+        /* 把制表符/换行等会破坏行格式的字符清掉，保证 Kotlin 侧好解析 */
+        char name[512];
+        size_t cp = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
+        memcpy(name, nb, cp);
+        name[cp] = 0;
+        free(nb);
+        for (size_t k = 0; k < cp; k++) {
+            if (name[k] == '\t' || name[k] == '\n' || name[k] == '\r') name[k] = ' ';
+        }
+        int w = snprintf(out + used, cap - used, "%s\t%s\t%s\n", name,
+                         sz ? sz : "0", mt ? mt : "0");
+        if (w <= 0 || (size_t)w >= cap - used) break;
+        used += (size_t)w;
+    }
+    read_line(fd, line, sizeof(line)); /* END，读不到也不影响 */
+    close(fd);
+    return out;
+}
+
+typedef struct {
+    char ip[64];
+    int port;
+    char b64name[1024];
+    jlong id;
+} ll_get_req;
+
+static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
+{
+    char err[256] = {0};
+    int fd = open_peer_conn(ip, port, err, sizeof(err));
+    if (fd < 0) {
+        cb_error(id, 2, err);
+        return;
+    }
+
+    char key[24];
+    part_key_of(b64name, key, sizeof(key));
+    char part[768];
+    snprintf(part, sizeof(part), "%s/.llget_%s.part", g_save_dir, key);
+
+    int64_t have = 0;
+    struct stat st;
+    if (stat(part, &st) == 0 && S_ISREG(st.st_mode)) have = (int64_t)st.st_size;
+
+    size_t need = strlen(b64name) + 40;
+    char *req = (char *)malloc(need);
+    if (!req) {
+        close(fd);
+        cb_error(id, 2, "内存不足");
+        return;
+    }
+    snprintf(req, need, "GET %s %lld\n", b64name, (long long)have);
+    int s = send_str(fd, req);
+    free(req);
+    if (s != 0) {
+        close(fd);
+        cb_error(id, 1, "发送请求失败");
+        return;
+    }
+
+    char line[1024];
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        close(fd);
+        cb_error(id, 1, "对方未响应");
+        return;
+    }
+    if (strncmp(line, "ERR", 3) == 0) {
+        parse_err(line, err, sizeof(err));
+        close(fd);
+        cb_error(id, 4, err);
+        return;
+    }
+    if (strncmp(line, "DATA ", 5) != 0) {
+        close(fd);
+        cb_error(id, 4, "对方响应异常");
+        return;
+    }
+    int64_t size = strtoll(line + 5, NULL, 10);
+    char *sp = strchr(line + 5, ' ');
+    int64_t off = sp ? strtoll(sp + 1, NULL, 10) : 0;
+    if (size < 0) size = 0;
+    if (off < 0 || off > size) off = 0;
+
+    int pfd = open(part, O_RDWR | O_CREAT, 0644);
+    if (pfd < 0) {
+        close(fd);
+        cb_error(id, 6, "本地无法写入缓存文件");
+        return;
+    }
+    /* 服务端给的起点和本地已有长度不一致时，以服务端为准截断，避免拼出坏文件 */
+    if (have != off) {
+        if (ftruncate(pfd, off) != 0) off = 0;
+        if (lseek(pfd, off, SEEK_SET) != off) off = 0;
+    }
+
+    ll_sha256_ctx sha;
+    ll_sha256_init(&sha);
+    if (off > 0) sha_feed_fd_range(pfd, 0, off, &sha);
+
+    uint8_t *buf = (uint8_t *)malloc(IO_CHUNK);
+    if (!buf) {
+        close(pfd);
+        close(fd);
+        cb_error(id, 2, "内存不足");
+        return;
+    }
+    int64_t got = off;
+    int64_t left = size - off;
+    int64_t last_report = 0;
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    int fail = 0;
+    while (left > 0) {
+        ll_task *task = task_find(id);
+        if (task && task->cancelled) {
+            fail = 2;
+            break;
+        }
+        size_t want = left > IO_CHUNK ? IO_CHUNK : (size_t)left;
+        ssize_t r = recv(fd, buf, want, 0);
+        if (r == 0) { fail = 1; break; }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            fail = 1;
+            break;
+        }
+        if (write(pfd, buf, (size_t)r) != r) { fail = 3; break; }
+        ll_sha256_update(&sha, buf, (size_t)r);
+        got += r;
+        left -= r;
+        gettimeofday(&t1, NULL);
+        int64_t dt = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000;
+        if (dt >= 200) {
+            int64_t speed = (got - last_report) * 1000 / (dt > 0 ? dt : 1);
+            cb_progress(id, got, size, speed);
+            last_report = got;
+            t0 = t1;
+        }
+    }
+    free(buf);
+
+    if (fail != 0) {
+        if (fail == 2) {
+            char m[64];
+            snprintf(m, sizeof(m), "ERR 10 cancelled\n");
+            send_str(fd, m);
+        }
+        close(pfd);
+        close(fd);
+        cb_progress(id, got, size, 0);
+        if (fail == 3) cb_error(id, 6, "写入本地失败，可能是存储空间不足");
+        else if (fail == 2) cb_error(id, 10, "已取消");
+        else cb_error(id, 1, "连接中断，已下部分保留，再点一次可续传");
+        return;
+    }
+
+    if (read_line(fd, line, sizeof(line)) <= 0 || strncmp(line, "SHA ", 4) != 0) {
+        close(pfd);
+        close(fd);
+        cb_error(id, 5, "没收到校验值，已下部分保留，可重试续传");
+        return;
+    }
+    char expect[80];
+    snprintf(expect, sizeof(expect), "%s", line + 4);
+    uint8_t dig[32];
+    ll_sha256_final(&sha, dig);
+    char hex[65];
+    ll_sha256_hex(dig, hex);
+    close(pfd);
+    close(fd);
+
+    if (strcasecmp(hex, expect) != 0) {
+        unlink(part);
+        cb_error(id, 5, "校验失败，文件已损坏，请重试");
+        return;
+    }
+
+    size_t nlen = 0;
+    uint8_t *nb = b64_decode(b64name, &nlen);
+    if (!nb || nlen == 0) {
+        free(nb);
+        cb_error(id, 5, "文件名无效");
+        return;
+    }
+    char name[512];
+    size_t cp = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
+    memcpy(name, nb, cp);
+    name[cp] = 0;
+    free(nb);
+    if (!name_is_safe(name)) snprintf(name, sizeof(name), "lanlink_file");
+
+    char dest[768];
+    unique_path(g_save_dir, name, dest, sizeof(dest));
+    if (rename(part, dest) != 0) {
+        cb_error(id, 6, "保存失败");
+        return;
+    }
+    cb_progress(id, size, size, 0);
+    cb_received(id, name, dest, size);
+}
+
+static void *get_thread(void *arg)
+{
+    ll_get_req *r = (ll_get_req *)arg;
+    fetch_run(r->ip, r->port, r->b64name, r->id);
+    free(r);
+    return NULL;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lanlink_app_NativeBridge_nativeListDir(JNIEnv *env, jobject thiz,
+                                                jstring jip, jint port)
+{
+    (void)thiz;
+    if (!jip) return NULL;
+    const char *ip = (*env)->GetStringUTFChars(env, jip, NULL);
+    if (!ip) return NULL;
+    char *out = list_dir_impl(ip, (int)port);
+    (*env)->ReleaseStringUTFChars(env, jip, ip);
+    if (!out) return NULL;
+    jstring js = (*env)->NewStringUTF(env, out);
+    free(out);
+    return js;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lanlink_app_NativeBridge_nativeFetchFile(JNIEnv *env, jobject thiz,
+                                                  jstring jip, jint port,
+                                                  jstring jb64, jlong id)
+{
+    (void)thiz;
+    if (!jip || !jb64) return -1;
+    const char *ip = (*env)->GetStringUTFChars(env, jip, NULL);
+    const char *b64 = (*env)->GetStringUTFChars(env, jb64, NULL);
+    if (!ip || !b64) {
+        if (ip) (*env)->ReleaseStringUTFChars(env, jip, ip);
+        if (b64) (*env)->ReleaseStringUTFChars(env, jb64, b64);
+        return -1;
+    }
+    ll_get_req *r = (ll_get_req *)calloc(1, sizeof(ll_get_req));
+    if (!r) {
+        (*env)->ReleaseStringUTFChars(env, jip, ip);
+        (*env)->ReleaseStringUTFChars(env, jb64, b64);
+        return -1;
+    }
+    snprintf(r->ip, sizeof(r->ip), "%s", ip);
+    snprintf(r->b64name, sizeof(r->b64name), "%s", b64);
+    r->port = (int)port;
+    r->id = id;
+    (*env)->ReleaseStringUTFChars(env, jip, ip);
+    (*env)->ReleaseStringUTFChars(env, jb64, b64);
+
+    task_register(id);
+    pthread_t th;
+    if (pthread_create(&th, NULL, get_thread, r) != 0) {
+        free(r);
+        task_done(id);
+        return -2;
+    }
+    pthread_detach(th);
     return 0;
 }
 

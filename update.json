@@ -1,10 +1,10 @@
 {
-  "versionCode": 12,
-  "versionName": "1.10.0",
+  "versionCode": 13,
+  "versionName": "1.11.0",
   "url": "https://github.com/Maxx-EX/LanLink/releases/latest/download/LanLink.apk",
   "alt": [
-    "https://aka.doubaocdn.com/s/EtlyEecIBF"
+    "https://aka.doubaocdn.com/s/QRXPQNoRSw"
   ],
-  "size": 2113517,
-  "notes": "内置多线程下载器 · 诊断日志 · 手动开启接收 · 三页玻璃导航 · 英文名与 7 语言说明"
+  "size": 2122821,
+  "notes": "传输用下载器：点设备就能浏览对方文件并拉取，支持断点续传与整文件校验 · 修「检查更新把 APK 当清单解析」 · 更新源加国内镜像"
 }

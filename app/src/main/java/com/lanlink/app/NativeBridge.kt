@@ -59,6 +59,19 @@ object NativeBridge {
     /** 取消任务 */
     external fun nativeCancel(taskId: Long)
 
+    /**
+     * 列对方设备接收目录里的文件。
+     * 返回每行 "文件名<TAB>大小<TAB>修改时间"；失败返回 "#ERR<TAB>原因"。
+     */
+    external fun nativeListDir(ip: String, port: Int): String?
+
+    /**
+     * 从对方设备拉一个文件到本机接收目录。b64Name 是文件名的 base64
+     * （C 层协议统一用 base64 传名字，避免空格/中文分隔歧义）。
+     * 返回 0 表示已在后台线程开始；进度/完成走 onProgress / onReceived。
+     */
+    external fun nativeFetchFile(ip: String, port: Int, b64Name: String, taskId: Long): Int
+
     /** 就地模糊 ARGB_8888 像素，纯 C 实现，低版本系统也能用 */
     external fun nativeBlur(pixels: IntArray, w: Int, h: Int, radius: Int)
 
