@@ -18,6 +18,11 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/action_crypt"
+        android:title="传输加密（口令）"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_logs"
         android:title="诊断日志"
         app:showAsAction="never" />

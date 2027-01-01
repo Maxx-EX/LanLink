@@ -167,6 +167,13 @@ class TransferService : Service() {
         val name = deviceName(this)
         val dir = saveDir(this)
         dir.mkdirs()
+        /* 口令要在 nativeStart 之前下发：进程可能由 Service 先起来，Activity 还没创建 */
+        try {
+            val pass = getSharedPreferences("lanlink_app", MODE_PRIVATE)
+                .getString("crypt_pass", "") ?: ""
+            NativeBridge.nativeSetKey(pass.ifEmpty { null })
+        } catch (_: Throwable) {
+        }
         val rc = try {
             NativeBridge.nativeStart(PORT, name, dir.absolutePath, uuid(this))
         } catch (t: Throwable) {

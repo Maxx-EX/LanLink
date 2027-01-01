@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD 11)
 add_library(lanlink SHARED
         lanlink.c
         sha256.c
+        aes.c
         glass.c)
 
 target_compile_options(lanlink PRIVATE

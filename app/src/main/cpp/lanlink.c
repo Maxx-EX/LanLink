@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include "sha256.h"
+#include "aes.h"
 
 #define TAG "LanLinkNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -773,6 +774,54 @@ static int g_port = DEFAULT_PORT;
 static char g_uuid[64] = {0};
 static char g_name[128] = {0};
 static char g_save_dir[512] = {0};
+
+/* ------------------------------------------------------------------ */
+/* 传输加密                                                            */
+/* 口令（留空=不加密）经 SHA-256 派生成主密钥，每条连接再用双方随机     */
+/* nonce 派生独立会话密钥，AES-256-CTR 只加密文件数据体；文件名/命令行  */
+/* 与文本消息不含内容、保持明文。                                       */
+/* ------------------------------------------------------------------ */
+
+static uint8_t g_mkey[32];
+static volatile int g_crypt = 0;
+
+static void xcrypt_data(const uint8_t *key, int64_t off, uint8_t *buf, size_t len)
+{
+    if (!key || len == 0) return;
+    ll_aes256 aes;
+    ll_aes256_init(&aes, key);
+    ll_aes256_ctr_skip(&aes, (uint64_t)(off >> 4), (size_t)(off & 15), buf, len);
+}
+
+static void gen_nonce(uint8_t out[16])
+{
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t r = read(fd, out, 16);
+        close(fd);
+        if (r == 16) return;
+    }
+    /* 兜底也绝不产生全零 nonce，否则同一口令下密钥会重复 */
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    uint64_t x = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+    for (int i = 0; i < 16; i++) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        out[i] = (uint8_t)(x >> 56);
+    }
+}
+
+static void derive_conn_key(const uint8_t cnonce[16], const uint8_t snonce[16],
+                            uint8_t out[32])
+{
+    ll_sha256_ctx s;
+    ll_sha256_init(&s);
+    ll_sha256_update(&s, "lanlink-e2e-v2", 14);
+    ll_sha256_update(&s, g_mkey, sizeof(g_mkey));
+    ll_sha256_update(&s, cnonce, 16);
+    ll_sha256_update(&s, snonce, 16);
+    ll_sha256_final(&s, out);
+}
 static volatile int g_conn_count = 0;
 
 typedef struct {
@@ -1137,7 +1186,7 @@ typedef struct {
 static int recv_file_body(int fd, int out_fd, int64_t start, int64_t size,
                           ll_task *task, ll_sha256_ctx *sha, const char *key,
                           const char *snap_path, char *err, size_t errsz,
-                          int64_t *got_out)
+                          int64_t *got_out, const uint8_t *ckey)
 {
     uint8_t *buf = (uint8_t *)malloc(IO_CHUNK);
     if (!buf) {
@@ -1185,6 +1234,9 @@ static int recv_file_body(int fd, int out_fd, int64_t start, int64_t size,
             free(buf);
             return -2;
         }
+        /* 收到的是密文：按本块起始偏移解出明文，再算哈希/落盘。
+         * 偏移不必 16 对齐，xcrypt_data 会按块内偏移取流。 */
+        if (ckey) xcrypt_data(ckey, got, buf, (size_t)n);
         ll_sha256_update(sha, buf, (size_t)n);
         size_t off = 0;
         while (off < (size_t)n) {
@@ -1316,7 +1368,8 @@ static int same_file_exists(const char *name, int64_t size, char *out, size_t ou
 }
 
 /* 返回 1 保持连接，0 关闭连接 */
-static int handle_file(int fd, const char *b64name, int64_t size, const char *key_in)
+static int handle_file(int fd, const char *b64name, int64_t size, const char *key_in,
+                       const uint8_t *ckey)
 {
     size_t nlen = 0;
     uint8_t *nb = b64_decode(b64name, &nlen);
@@ -1472,7 +1525,7 @@ static int handle_file(int fd, const char *b64name, int64_t size, const char *ke
     char err[256] = {0};
     int64_t got = offset;   /* recv_file_body 会填成实际落盘进度 */
     int rc = recv_file_body(fd, out, offset, size, task, &sha, key, snap,
-                            err, sizeof(err), &got);
+                            err, sizeof(err), &got, ckey);
 
     char expect[128] = {0};
     if (rc == 0) {
@@ -1637,7 +1690,7 @@ static void handle_list(int fd)
 }
 
 /* GET <b64名> <off>  →  DATA <size> <off> + 剩余字节 + SHA <整文件hex> */
-static void handle_get(int fd, const char *b64name, int64_t off)
+static void handle_get(int fd, const char *b64name, int64_t off, const uint8_t *ckey)
 {
     size_t nlen = 0;
     uint8_t *nb = b64_decode(b64name, &nlen);
@@ -1707,6 +1760,7 @@ static void handle_get(int fd, const char *b64name, int64_t off)
         size_t want = left > IO_CHUNK ? IO_CHUNK : (size_t)left;
         ssize_t r = read(rfd, buf, want);
         if (r <= 0) { broken = 1; break; }
+        if (ckey) xcrypt_data(ckey, size - left, buf, (size_t)r);
         if (send_all(fd, buf, (size_t)r) != 0) { broken = 1; break; }
         left -= r;
         gettimeofday(&t1, NULL);
@@ -1739,17 +1793,73 @@ static void server_conn_loop(int fd)
         return;
     }
 
+    uint8_t ckey[32];
+    memset(ckey, 0, sizeof(ckey));
+    int encrypted = 0;
+
     if (read_line(fd, line, MAX_LINE) <= 0 || strncmp(line, "HELLO ", 6) != 0) {
+        free(line);
+        close(fd);
+        return;
+    }
+    /* HELLO <版本> <uuid> <b64名> [b64(cnonce)]
+     * 按 token 数组取，最后一个是 nonce：uuid / 设备名可能为空，
+     * 用固定位置取会在空字段处整体错位，这里不能那么脆。 */
+    char *tok[8];
+    int nt = 0;
+    char *hsave = NULL;
+    for (char *t = strtok_r(line, " ", &hsave); t && nt < 8;
+         t = strtok_r(NULL, " ", &hsave)) {
+        tok[nt++] = t;
+    }
+    char *hver = nt > 1 ? tok[1] : NULL;
+    int want_crypt = (hver && strcmp(hver, "2") == 0);
+    char *hb64c = (want_crypt && nt >= 3) ? tok[nt - 1] : NULL;
+
+    if (want_crypt && !g_crypt) {
+        send_str(fd, "ERR 2 本机未开启加密传输\n");
+        free(line);
+        close(fd);
+        return;
+    }
+    if (!want_crypt && g_crypt) {
+        send_str(fd, "ERR 2 本机已开启加密传输，请给对方设置同一口令\n");
         free(line);
         close(fd);
         return;
     }
 
     char *b64self = b64_encode(g_name, strlen(g_name));
-    char welcome[512];
-    snprintf(welcome, sizeof(welcome), "WELCOME 1 %s\n", b64self ? b64self : "");
+    char welcome[768];
+    if (want_crypt) {
+        size_t cnlen = 0;
+        uint8_t *cn = hb64c ? b64_decode(hb64c, &cnlen) : NULL;
+        if (!cn || cnlen != 16) {
+            free(cn);
+            free(b64self);
+            send_str(fd, "ERR 2 握手数据异常\n");
+            free(line);
+            close(fd);
+            return;
+        }
+        uint8_t snonce[16];
+        gen_nonce(snonce);
+        derive_conn_key(cn, snonce, ckey);
+        encrypted = 1;
+        free(cn);
+        char *b64sn = b64_encode((const char *)snonce, 16);
+        snprintf(welcome, sizeof(welcome), "WELCOME 2 %s %s\n",
+                 b64self ? b64self : "", b64sn ? b64sn : "");
+        free(b64sn);
+    } else {
+        snprintf(welcome, sizeof(welcome), "WELCOME 1 %s\n", b64self ? b64self : "");
+    }
     free(b64self);
-    send_str(fd, welcome);
+    if (send_str(fd, welcome) != 0) {
+        free(line);
+        close(fd);
+        return;
+    }
 
     int64_t idle_ms = 0;
     while (g_running) {
@@ -1777,7 +1887,7 @@ static void server_conn_loop(int fd)
                 send_str(fd, "ERR 3 bad-get\n");
                 continue;
             }
-            handle_get(fd, gb64, goff ? strtoll(goff, NULL, 10) : 0);
+            handle_get(fd, gb64, goff ? strtoll(goff, NULL, 10) : 0, encrypted ? ckey : NULL);
         } else if (strncmp(line, "FILE ", 5) == 0) {
             char *save = NULL;
             char *b64name = strtok_r(line + 5, " ", &save);
@@ -1789,7 +1899,7 @@ static void server_conn_loop(int fd)
             int64_t size = strtoll(size_s, NULL, 10);
             char *key_s = strtok_r(NULL, " ", &save);
             /* 文件名统一 base64，因此不会出现空格导致切分歧义 */
-            if (!handle_file(fd, b64name, size, key_s)) break;
+            if (!handle_file(fd, b64name, size, key_s, encrypted ? ckey : NULL)) break;
         } else if (strncmp(line, "TEXT ", 5) == 0) {
             handle_text(fd, line + 5);
         } else if (strcmp(line, "PING") == 0) {
@@ -2039,13 +2149,29 @@ static void collect_local_ips(char *out, size_t outsz)
     freeifaddrs(ifa);
 }
 
-/* 返回 0 成功，负值失败；错误信息写 err */
-static int handshake(int fd, char *err, size_t errsz)
+static int parse_err(const char *line, char *err, size_t errsz);
+
+/* 握手。返回 0 成功，负值失败；本机开启加密时把会话密钥写进 ckey。 */
+static int handshake(int fd, uint8_t ckey[32], char *err, size_t errsz)
 {
     char *b64name = b64_encode(g_name, strlen(g_name));
     if (!b64name) return -1;
-    char buf[512];
-    snprintf(buf, sizeof(buf), "HELLO 1 %s %s\n", g_uuid, b64name);
+
+    char buf[768];
+    uint8_t cnonce[16];
+    memset(cnonce, 0, sizeof(cnonce));
+    if (g_crypt) {
+        gen_nonce(cnonce);
+        char *b64n = b64_encode((const char *)cnonce, 16);
+        if (!b64n) {
+            free(b64name);
+            return -1;
+        }
+        snprintf(buf, sizeof(buf), "HELLO 2 %s %s %s\n", g_uuid, b64name, b64n);
+        free(b64n);
+    } else {
+        snprintf(buf, sizeof(buf), "HELLO 1 %s %s\n", g_uuid, b64name);
+    }
     free(b64name);
 
     if (send_str(fd, buf) != 0) {
@@ -2053,10 +2179,55 @@ static int handshake(int fd, char *err, size_t errsz)
         return -1;
     }
     char line[1024];
-    if (read_line(fd, line, sizeof(line)) <= 0 || strncmp(line, "WELCOME", 7) != 0) {
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        LOGI("hs: no response (crypt=%d)", g_crypt);
         snprintf(err, errsz, "对方未响应");
         return -2;
     }
+    LOGI("hs: crypt=%d resp=[%s]", g_crypt, line);
+    if (strncmp(line, "ERR", 3) == 0) {
+        parse_err(line, err, errsz);
+        /* ERR 2 是加密/握手配置不匹配：重试一万次也一样，交给上层直接报错 */
+        int ecode = atoi(line + 4);
+        return ecode == 2 ? -3 : -2;
+    }
+    if (strncmp(line, "WELCOME 2 ", 10) != 0) {
+        if (g_crypt) {
+            snprintf(err, errsz, "对方未开启加密传输，请让对方设置同一口令");
+            return -3;
+        }
+        if (strncmp(line, "WELCOME", 7) != 0) {
+            snprintf(err, errsz, "对方未响应");
+            return -2;
+        }
+        return 0;
+    }
+    if (!g_crypt) {
+        snprintf(err, errsz, "对方要求加密传输，本机未设置口令");
+        return -3;
+    }
+    /* WELCOME 2 <b64名> <b64(snonce)>：设备名可能为空，最后一个 token 才是 nonce */
+    char *wtok[8];
+    int wnt = 0;
+    char *save = NULL;
+    for (char *t = strtok_r(line, " ", &save); t && wnt < 8;
+         t = strtok_r(NULL, " ", &save)) {
+        wtok[wnt++] = t;
+    }
+    char *b64sn = wnt >= 3 ? wtok[wnt - 1] : NULL;
+    if (!b64sn) {
+        snprintf(err, errsz, "握手数据异常");
+        return -3;
+    }
+    size_t nlen = 0;
+    uint8_t *sn = b64_decode(b64sn, &nlen);
+    if (!sn || nlen != 16) {
+        free(sn);
+        snprintf(err, errsz, "握手数据异常");
+        return -3;
+    }
+    if (ckey) derive_conn_key(cnonce, sn, ckey);
+    free(sn);
     return 0;
 }
 
@@ -2065,7 +2236,10 @@ static int parse_err(const char *line, char *err, size_t errsz)
     if (strncmp(line, "ERR ", 4) != 0) return 0;
     int code = atoi(line + 4);
     const char *msg = strchr(line + 4, ' ');
-    if (code == 6) snprintf(err, errsz, "对方存储空间不足");
+    if (code == 2) {
+        /* 2 = 加密/握手类配置不匹配：把对方原话透出来，别让人对着"重连中"猜 */
+        snprintf(err, errsz, "%s", msg ? msg : "对方拒绝了握手");
+    } else if (code == 6) snprintf(err, errsz, "对方存储空间不足");
     else if (code == 11) snprintf(err, errsz, "对方连接数已满，请稍后再试");
     else if (code == 5) snprintf(err, errsz, "文件校验失败");
     else snprintf(err, errsz, "对方拒绝接收%s", msg ? msg : "");
@@ -2082,7 +2256,7 @@ static int send_text_impl(const char *ip, int port, const char *text, jlong id,
     }
     set_common_sockopt(fd);
 
-    int rc = handshake(fd, err, errsz);
+    int rc = handshake(fd, NULL, err, errsz);
     if (rc != 0) { close(fd); return rc; }
 
     char *b64 = b64_encode(text, strlen(text));
@@ -2217,8 +2391,15 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
         first_fail_ms = 0;
         set_common_sockopt(fd);
 
-        if (handshake(fd, err, errsz) != 0) {
+        uint8_t ckey[32];
+        memset(ckey, 0, sizeof(ckey));
+        int hrc = handshake(fd, ckey, err, errsz);
+        if (hrc != 0) {
             close(fd);
+            if (hrc == -3) {   /* 口令/加密不匹配：重试只会一直撞，直接告诉用户 */
+                rc = -1;
+                break;
+            }
             net_fails++;
             continue;
         }
@@ -2266,6 +2447,9 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
             continue;
         } else {
             parse_err(resp, err, errsz);
+            if (g_crypt && strncmp(resp, "ERR 5", 5) == 0) {
+                snprintf(err, errsz, "校验失败：口令与对方不一致，或文件在传输中被改");
+            }
             close(fd);
             break;   /* 对端明确拒绝（空间不足/校验失败等），重试无意义 */
         }
@@ -2325,6 +2509,8 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
             }
 
             ll_sha256_update(&sha, buf, got);
+            /* 加密只影响链路，哈希仍按明文算，对端解完再校验才一致 */
+            if (g_crypt) xcrypt_data(ckey, sent, buf, got);
             if (send_all(fd, buf, got) != 0) {
                 snprintf(err, errsz, "网络中断：%s", strerror(errno));
                 failed = 1;
@@ -2385,6 +2571,9 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
             if (strcmp(done_line, "OK") != 0) {
                 parse_err(done_line, err, errsz);
                 if (err[0] == 0) snprintf(err, errsz, "对方未能保存文件");
+                if (g_crypt && strncmp(done_line, "ERR 5", 5) == 0) {
+                    snprintf(err, errsz, "校验失败：口令与对方不一致，或文件在传输中被改");
+                }
                 close(fd);
                 break;   /* 对端校验失败等，重试也没用 */
             }
@@ -2540,7 +2729,8 @@ Java_com_lanlink_app_NativeBridge_nativeStart(JNIEnv *env, jobject thiz,
 /* 客户端：列对方目录、从对方拉文件                                      */
 /* ------------------------------------------------------------------ */
 
-static int open_peer_conn(const char *ip, int port, char *err, size_t errsz)
+static int open_peer_conn(const char *ip, int port, uint8_t ckey[32],
+                         char *err, size_t errsz)
 {
     int fd = connect_timeout(ip, port, 5000, NULL);
     if (fd < 0) {
@@ -2548,7 +2738,8 @@ static int open_peer_conn(const char *ip, int port, char *err, size_t errsz)
         return -1;
     }
     set_common_sockopt(fd);
-    if (handshake(fd, err, errsz) != 0) {
+    if (ckey) memset(ckey, 0, 32);
+    if (handshake(fd, ckey, err, errsz) != 0) {
         close(fd);
         return -1;
     }
@@ -2572,7 +2763,7 @@ static void part_key_of(const char *b64name, char *out, size_t outsz)
 static char *list_dir_impl(const char *ip, int port)
 {
     char err[256] = {0};
-    int fd = open_peer_conn(ip, port, err, sizeof(err));
+    int fd = open_peer_conn(ip, port, NULL, err, sizeof(err));
     if (fd < 0) {
         size_t need = strlen(err) + 8;
         char *o = (char *)malloc(need);
@@ -2644,7 +2835,8 @@ typedef struct {
 static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
 {
     char err[256] = {0};
-    int fd = open_peer_conn(ip, port, err, sizeof(err));
+    uint8_t ckey[32];
+    int fd = open_peer_conn(ip, port, ckey, err, sizeof(err));
     if (fd < 0) {
         cb_error(id, 2, err);
         return;
@@ -2742,6 +2934,7 @@ static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
             fail = 1;
             break;
         }
+        if (g_crypt) xcrypt_data(ckey, got, buf, (size_t)r);
         if (write(pfd, buf, (size_t)r) != r) { fail = 3; break; }
         ll_sha256_update(&sha, buf, (size_t)r);
         got += r;
@@ -2789,7 +2982,8 @@ static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
 
     if (strcasecmp(hex, expect) != 0) {
         unlink(part);
-        cb_error(id, 5, "校验失败，文件已损坏，请重试");
+        cb_error(id, 5, g_crypt ? "校验失败：口令与对方不一致，请核对两边的口令"
+                                : "校验失败，文件已损坏，请重试");
         return;
     }
 
@@ -2986,6 +3180,33 @@ Java_com_lanlink_app_NativeBridge_nativeCancel(JNIEnv *env, jobject thiz, jlong 
         if (g_tasks[i].active && g_tasks[i].id == id) g_tasks[i].cancelled = 1;
     }
     pthread_mutex_unlock(&g_task_lock);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_lanlink_app_NativeBridge_nativeSetKey(JNIEnv *env, jobject thiz, jstring jpass)
+{
+    (void)thiz;
+    if (!jpass) {
+        g_crypt = 0;
+        memset(g_mkey, 0, sizeof(g_mkey));
+        return 0;
+    }
+    const char *pass = (*env)->GetStringUTFChars(env, jpass, NULL);
+    if (!pass) return -1;
+    size_t len = strlen(pass);
+    if (len == 0) {
+        g_crypt = 0;
+        memset(g_mkey, 0, sizeof(g_mkey));
+    } else {
+        ll_sha256_ctx s;
+        ll_sha256_init(&s);
+        ll_sha256_update(&s, "lanlink-master", 14);
+        ll_sha256_update(&s, pass, len);
+        ll_sha256_final(&s, g_mkey);
+        g_crypt = 1;
+    }
+    (*env)->ReleaseStringUTFChars(env, jpass, pass);
+    return g_crypt;
 }
 
 JNIEXPORT void JNICALL

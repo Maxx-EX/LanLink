@@ -106,6 +106,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        applyCryptKey()
         LanBus.setManualPeers(RemotePeers.load(this))
 
         b.rvPeers.layoutManager = LinearLayoutManager(this)
@@ -489,6 +490,58 @@ class MainActivity : AppCompatActivity() {
         }
         if (actions.childCount > 0) box.addView(actions)
         return card
+    }
+
+    /** 把口令交给原生层（空串 = 关闭加密）。每次启动都重新下发，进程重启不会丢。 */
+    private fun applyCryptKey() {
+        if (!NativeBridge.available) return
+        val pass = getSharedPreferences("lanlink_app", MODE_PRIVATE)
+            .getString("crypt_pass", "") ?: ""
+        try {
+            NativeBridge.nativeSetKey(pass.ifEmpty { null })
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 设置/清除传输口令：两端口令必须一致，否则对方会直接拒绝握手 */
+    private fun showCryptDialog() {
+        val prefs = getSharedPreferences("lanlink_app", MODE_PRIVATE)
+        val cur = prefs.getString("crypt_pass", "") ?: ""
+        val edit = EditText(this).apply {
+            hint = "留空 = 不加密；填写 = 双方必须一致"
+            setSingleLine()
+            setText(cur)
+            setSelection(cur.length)
+        }
+        val tip = android.widget.TextView(this).apply {
+            text = "开启后，文件数据在链路上用 AES-256-CTR 加密，" +
+                "每次连接的密钥由双方随机数派生，口令本身不传输。\n" +
+                "文件名、进度、文本消息仍是明文；两端口令不一致会直接握手失败，不会静默降级。"
+            textSize = 13f
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            addView(tip)
+            addView(edit)
+            setPadding(dp(4), dp(8), dp(4), 0)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("传输加密")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val pass = edit.text.toString()
+                prefs.edit().putString("crypt_pass", pass).apply()
+                applyCryptKey()
+                toast(if (pass.isEmpty()) "已关闭加密（对方也需关闭）" else "已开启加密，请让对方设置同一口令")
+            }
+            .setNeutralButton("关闭加密") { _, _ ->
+                prefs.edit().putString("crypt_pass", "").apply()
+                applyCryptKey()
+                toast("已关闭加密")
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun showLogs() {
@@ -1141,6 +1194,10 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.action_check_update -> {
                 checkUpdate(manual = true)
+                true
+            }
+            R.id.action_crypt -> {
+                showCryptDialog()
                 true
             }
             R.id.action_logs -> {

@@ -32,6 +32,12 @@ Version manifest: https://raw.githubusercontent.com/Maxx-EX/LanLink/main/update.
 - Manual start: auto-start can be switched off, then you open the receiving service yourself
 - Cross-subnet: add a peer by IP when broadcast cannot reach it
 
+**Optional encryption**
+- Set a passphrase in the menu and file data is encrypted on the wire with AES-256-CTR
+- Every connection derives its own key from both sides' random nonces; the passphrase itself is never sent
+- Mismatched passphrases fail the handshake with a clear message — it never silently falls back to plaintext
+- Resume still works on encrypted transfers: offsets need not be 16-byte aligned
+
 **Pull from a peer**
 - Tap any device → **Browse peer files**: the list comes straight from that device's receiving folder
 - Pick a file and it is pulled to you — the peer only sends, you decide what to take

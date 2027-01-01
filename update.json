@@ -1,10 +1,10 @@
 {
-  "versionCode": 13,
-  "versionName": "1.11.0",
+  "versionCode": 14,
+  "versionName": "1.12.0",
   "url": "https://github.com/Maxx-EX/LanLink/releases/latest/download/LanLink.apk",
   "alt": [
-    "https://aka.doubaocdn.com/s/QRXPQNoRSw"
+    "https://aka.doubaocdn.com/s/cafVBn9fy0"
   ],
-  "size": 2122821,
-  "notes": "传输用下载器：点设备就能浏览对方文件并拉取，支持断点续传与整文件校验 · 修「检查更新把 APK 当清单解析」 · 更新源加国内镜像"
+  "size": 2181277,
+  "notes": "传输加密（可选口令，AES-256-CTR，每条连接独立密钥，断点续传照样能续）· 口令不一致直接报错不静默降级 · 口令框可开可关"
 }
