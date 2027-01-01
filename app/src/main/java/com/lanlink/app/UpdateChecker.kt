@@ -160,16 +160,24 @@ object UpdateChecker {
     fun apkFile(ctx: Context, versionName: String): File =
         File(ctx.getExternalFilesDir("update"), "LanLink-$versionName.apk")
 
-    /** 3 秒探一下主机通不通，国内直连 GitHub 经常是不通的 */
+    /**
+     * 3 秒探一下能不能下：国内直连 GitHub 经常不通。
+     * 用 GET + Range 只取 1 字节 —— 有些 CDN 的 HEAD 会 302 后再 404，HEAD 判不准。
+     */
     private fun reachable(urlStr: String): Boolean = try {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 3000
-            readTimeout = 3000
+            readTimeout = 4000
             instanceFollowRedirects = true
-            requestMethod = "HEAD"
+            requestMethod = "GET"
+            setRequestProperty("Range", "bytes=0-0")
             setRequestProperty("User-Agent", "LanLink/${BuildConfig.VERSION_NAME}")
         }
         val code = conn.responseCode
+        try {
+            conn.inputStream.use { it.read() }
+        } catch (_: Throwable) {
+        }
         conn.disconnect()
         code in 200..399
     } catch (_: Throwable) {
