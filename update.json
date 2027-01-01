@@ -1,10 +1,10 @@
 {
-  "versionCode": 11,
-  "versionName": "1.9.0",
+  "versionCode": 12,
+  "versionName": "1.10.0",
   "url": "https://github.com/Maxx-EX/LanLink/releases/latest/download/LanLink.apk",
   "alt": [
-    "https://aka.doubaocdn.com/s/m97ZgJxCbS"
+    "https://aka.doubaocdn.com/s/NI75R5QcfR"
   ],
-  "size": 2093717,
-  "notes": "液态玻璃：纯 C 模糊内核，Android 7 起也是真模糊；双页 + 底部导航；断网 15 秒自动接回（网络恢复立即重连）；文件可导出到系统下载目录；修 PDF/云盘文件打不开"
+  "size": 2113517,
+  "notes": "内置多线程下载器 · 诊断日志 · 手动开启接收 · 三页玻璃导航 · 英文名与 7 语言说明"
 }

@@ -358,7 +358,7 @@ class TransferService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_transfer)
-            .setContentTitle("LanLink 局域网快传")
+            .setContentTitle("LanLink")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

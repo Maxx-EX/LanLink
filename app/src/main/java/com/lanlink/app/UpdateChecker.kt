@@ -200,7 +200,7 @@ object UpdateChecker {
         apkFile(ctx, info.versionName).delete()
 
         val req = DownloadManager.Request(Uri.parse(resolvedUrl))
-            .setTitle("LanLink 快传 ${info.versionName}")
+            .setTitle("LanLink ${info.versionName}")
             .setDescription("正在下载更新…")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_DOWNLOADS, "LanLink-${info.versionName}.apk")

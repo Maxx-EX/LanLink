@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.IntentFilter
@@ -137,8 +138,14 @@ class MainActivity : AppCompatActivity() {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        Logs.install(this)
+        Logs.i("ui", "启动 v${BuildConfig.VERSION_NAME} sdk=${Build.VERSION.SDK_INT}")
+
+        // 自动启动可以关掉：关掉后每次都要在首页手动打开接收开关
+        val app = getSharedPreferences("lanlink_app", MODE_PRIVATE)
+        val autoStart = app.getBoolean("auto_start", true)
         val prefs = getSharedPreferences(TransferService.PREFS, MODE_PRIVATE)
-        if (prefs.getBoolean(TransferService.KEY_ENABLED, true)) {
+        if (autoStart && prefs.getBoolean(TransferService.KEY_ENABLED, true)) {
             TransferService.start(this)
         }
 
@@ -197,6 +204,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    DlBus.tasks.collect {
+                        if (b.pageDownload.isVisible) renderDownloads()
+                    }
+                }
+                launch {
                     LanBus.texts.collect { list ->
                         val latest = list.firstOrNull() ?: return@collect
                         if (latest.first > seenTextTs) {
@@ -246,6 +258,8 @@ class MainActivity : AppCompatActivity() {
     // ---------------- 界面：液态玻璃 + 双页 ----------------
 
     private var curTab = 0
+    private var prevTab = 0
+    private var dlThreads = 0
     private var liquidAnim: ValueAnimator? = null
 
     private fun isNight(): Boolean =
@@ -287,7 +301,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupTabs() {
         b.tabTransfer.setOnClickListener { selectTab(0) }
-        b.tabFiles.setOnClickListener { selectTab(1) }
+        b.tabDownload.setOnClickListener { selectTab(1) }
+        b.tabFiles.setOnClickListener { selectTab(2) }
+
+        b.btnPaste.setOnClickListener {
+            val cm = getSystemService(ClipboardManager::class.java)
+            val txt = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
+            if (txt.startsWith("http")) {
+                b.etUrl.setText(txt)
+                toast("已粘贴链接")
+            } else {
+                toast("剪贴板里没有链接")
+            }
+        }
+        b.btnStartDownload.setOnClickListener {
+            val url = b.etUrl.text.toString().trim()
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                toast("请粘贴 http/https 直链")
+                return@setOnClickListener
+            }
+            DownloaderService.start(this, url, null, selectedThreads())
+            b.etUrl.setText("")
+            toast("已加入下载队列")
+            selectTab(1)
+        }
+        b.btnClearDl.setOnClickListener {
+            DlBus.clearFinished()
+            renderDownloads()
+        }
         b.btnCheckUpdate.setOnClickListener { checkUpdate(manual = true) }
         b.btnFolder2.setOnClickListener { showSavePath() }
         b.btnClearFiles.setOnClickListener {
@@ -299,17 +340,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectTab(index: Int) {
         curTab = index
-        val showTransfer = index == 0
-        val from = if (showTransfer) b.pageFiles else b.pageTransfer
-        val to = if (showTransfer) b.pageTransfer else b.pageFiles
-        if (from.isVisible) {
-            from.animate().alpha(0f).setDuration(90).withEndAction { from.isVisible = false }
-            to.isVisible = true
-            to.alpha = 0f
-            to.animate().alpha(1f).setDuration(160).start()
-        } else {
-            b.pageTransfer.isVisible = showTransfer
-            b.pageFiles.isVisible = !showTransfer
+        val pages = listOf(b.pageTransfer, b.pageDownload, b.pageFiles)
+        val from = pages.getOrNull(prevTab)
+        val to = pages.getOrNull(index)
+        prevTab = index
+        if (to != null) {
+            if (from != null && from !== to && from.isVisible) {
+                from.animate().alpha(0f).setDuration(90).withEndAction { from.isVisible = false }
+                to.isVisible = true
+                to.alpha = 0f
+                to.animate().alpha(1f).setDuration(160).start()
+            } else {
+                pages.forEachIndexed { i, v -> v.isVisible = i == index }
+            }
         }
 
         val active = ContextCompat.getColor(this, R.color.primary)
@@ -325,11 +368,145 @@ class MainActivity : AppCompatActivity() {
                 setColor((0x1F shl 24) or (active and 0xFFFFFF))
             } else null
         }
-        decorate(b.tvTabTransfer, b.icTabTransfer, showTransfer)
-        decorate(b.tvTabFiles, b.icTabFiles, !showTransfer)
+        decorate(b.tvTabTransfer, b.icTabTransfer, index == 0)
+        decorate(b.tvTabDownload, b.icTabDownload, index == 1)
+        decorate(b.tvTabFiles, b.icTabFiles, index == 2)
+        if (index == 1) renderDownloads()
     }
 
-    // ---------------- 发送 ----------------
+    private fun selectedThreads(): Int = dlThreads
+
+    private fun renderDownloads() {
+        val list = DlBus.tasks.value
+        b.tvDlEmpty.isVisible = list.isEmpty()
+        b.dlList.removeAllViews()
+        for (t in list) {
+            b.dlList.addView(downloadRow(t))
+        }
+    }
+
+    private fun downloadRow(t: DlTask): View {
+        val card = com.google.android.material.card.MaterialCardView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.glass_card))
+            radius = 20f * resources.displayMetrics.density
+            strokeWidth = 1
+            strokeColor = ContextCompat.getColor(this@MainActivity, R.color.glass_stroke)
+            cardElevation = 0f
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        card.addView(box)
+
+        val title = android.widget.TextView(this).apply {
+            text = t.name
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            textSize = 14f
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        box.addView(title)
+
+        val pct = if (t.total > 0) (t.done * 100 / t.total).toInt() else 0
+        val status = android.widget.TextView(this).apply {
+            text = when (t.state) {
+                DlTask.DONE -> "已完成 · ${formatSize(t.total)}"
+                DlTask.FAILED -> "失败：${t.msg ?: "未知错误"}"
+                DlTask.PAUSED -> "已暂停 ${pct}%"
+                else -> buildString {
+                    append(pct).append("%  ")
+                    if (t.total > 0) append("${formatSize(t.done)} / ${formatSize(t.total)}  ")
+                    if (t.speed > 0) append(formatSize(t.speed)).append("/s  ")
+                    append("${t.threads} 线程")
+                }
+            }
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        box.addView(status)
+
+        if (t.state == DlTask.RUNNING || t.state == DlTask.PAUSED) {
+            val bar = com.google.android.material.progressindicator.LinearProgressIndicator(this).apply {
+                max = 100
+                progress = pct
+                isIndeterminate = t.total <= 0
+                trackThickness = dp(5)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            box.addView(bar)
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        fun action(text: String, on: () -> Unit) {
+            actions.addView(com.google.android.material.button.MaterialButton(
+                this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                this.text = text
+                textSize = 13f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(14), dp(2), dp(14), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) }
+                setOnClickListener { on() }
+            })
+        }
+        when (t.state) {
+            DlTask.RUNNING -> {
+                action("暂停") { DownloaderService.pause(this, t.id); renderDownloads() }
+                action("取消") { DownloaderService.cancel(this, t.id); renderDownloads() }
+            }
+            DlTask.PAUSED -> {
+                action("继续") {
+                    toast("重新加入下载，会从已下载的部分接着传")
+                    DownloaderService.start(this, t.url,
+                        t.dest?.let { File(it).name } ?: t.name, t.threads)
+                    DlBus.remove(t.id)
+                    renderDownloads()
+                }
+                action("取消") { DownloaderService.cancel(this, t.id); DlBus.remove(t.id); renderDownloads() }
+            }
+            DlTask.DONE -> {
+                action("打开") {
+                    val p = t.dest ?: return@action
+                    fileMenu(ReceivedFile(File(p).name, p, t.total, System.currentTimeMillis()))
+                }
+                action("移除") { DlBus.remove(t.id); renderDownloads() }
+            }
+            else -> action("移除") { DlBus.remove(t.id); renderDownloads() }
+        }
+        if (actions.childCount > 0) box.addView(actions)
+        return card
+    }
+
+    private fun showLogs() {
+        val text = Logs.dump(this)
+        val view = android.widget.ScrollView(this).apply {
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(android.widget.TextView(this@MainActivity).apply {
+                this.text = text
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+            })
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("诊断日志")
+            .setView(view)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("分享") { _, _ -> Logs.share(this, text) }
+            .show()
+    }
 
     private fun onPeerClicked(peer: Peer) {
         MaterialAlertDialogBuilder(this)
@@ -887,6 +1064,17 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.action_check_update -> {
                 checkUpdate(manual = true)
+                true
+            }
+            R.id.action_logs -> {
+                showLogs()
+                true
+            }
+            R.id.action_auto_start -> {
+                val app = getSharedPreferences("lanlink_app", MODE_PRIVATE)
+                val on = app.getBoolean("auto_start", true)
+                app.edit().putBoolean("auto_start", !on).apply()
+                toast(if (!on) "已开启：下次启动自动开接收" else "已关闭：启动后需要手动打开接收开关")
                 true
             }
             R.id.action_update_source -> {

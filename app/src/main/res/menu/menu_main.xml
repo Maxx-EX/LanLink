@@ -13,6 +13,16 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/action_auto_start"
+        android:title="启动时自动开接收"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_logs"
+        android:title="诊断日志"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_check_update"
         android:title="检查更新"
         app:showAsAction="never" />
