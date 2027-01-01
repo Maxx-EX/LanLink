@@ -57,7 +57,8 @@ object UpdateChecker {
         val versionName: String,
         val url: String,
         val notes: String,
-        val size: Long
+        val size: Long,
+        val alts: List<String> = emptyList()
     )
 
     /** 用户手工指定过就用它，否则按固定源列表依次试 */
@@ -120,12 +121,20 @@ object UpdateChecker {
         val vn = o.optString("versionName", "")
         val url = o.optString("url", "")
         if (vc <= 0 || vn.isBlank()) return@withContext null
+        val alts = ArrayList<String>()
+        o.optJSONArray("alt")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i, "")
+                if (u.startsWith("http")) alts.add(u)
+            }
+        }
         Info(
             versionCode = vc,
             versionName = vn,
             url = if (url.startsWith("http")) url else FIXED_APK,
             notes = o.optString("notes", ""),
-            size = o.optLong("size", 0L)
+            size = o.optLong("size", 0L),
+            alts = alts
         )
     }
 
@@ -151,15 +160,38 @@ object UpdateChecker {
     fun apkFile(ctx: Context, versionName: String): File =
         File(ctx.getExternalFilesDir("update"), "LanLink-$versionName.apk")
 
+    /** 3 秒探一下主机通不通，国内直连 GitHub 经常是不通的 */
+    private fun reachable(urlStr: String): Boolean = try {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 3000
+            readTimeout = 3000
+            instanceFollowRedirects = true
+            requestMethod = "HEAD"
+            setRequestProperty("User-Agent", "LanLink/${BuildConfig.VERSION_NAME}")
+        }
+        val code = conn.responseCode
+        conn.disconnect()
+        code in 200..399
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** 主地址不通就逐个换备用地址，避免"点更新一直转圈下不动" */
+    fun pickUrl(info: Info): String {
+        if (reachable(info.url)) return info.url
+        for (alt in info.alts) if (reachable(alt)) return alt
+        return info.url
+    }
+
     /** 用系统下载器下载，返回 downloadId */
-    fun download(ctx: Context, info: Info): Long {
+    fun download(ctx: Context, info: Info, resolvedUrl: String = info.url): Long {
         val dir = ctx.getExternalFilesDir("update")
             ?: File(ctx.filesDir, "update")
         dir.mkdirs()
         // 清掉同名旧包，避免下载器改名成 (1).apk 后找不到
         apkFile(ctx, info.versionName).delete()
 
-        val req = DownloadManager.Request(Uri.parse(info.url))
+        val req = DownloadManager.Request(Uri.parse(resolvedUrl))
             .setTitle("LanLink 快传 ${info.versionName}")
             .setDescription("正在下载更新…")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)

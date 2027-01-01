@@ -95,9 +95,11 @@ class TransferService : Service() {
         acquireMulticastLock()
         scanExistingFilesAsync()
 
-        // 仅在有传输时持有 Wi-Fi 高性能锁：屏幕熄灭也能跑满带宽，平时不额外耗电
+        // 接收服务开着就一直占着 Wi-Fi 高性能锁：否则对端连进来的瞬间可能撞上 Wi-Fi 休眠，
+        // 表现为"对方显示连上了就是收不到数据"。真正传输时再额外加 CPU 锁。
+        acquireWifiLockOnly()
         scope.launch {
-            LanBus.busy.collect { on -> if (on) acquireWifiLock() else releaseWifiLock() }
+            LanBus.busy.collect { on -> if (on) acquireCpuLock() else releaseCpuLock() }
         }
 
         // 通知栏显示实时进度（限流 1 秒一次，避免刷屏）
@@ -286,6 +288,26 @@ class TransferService : Service() {
         }
         wifiLock = null
         releaseCpuLock()
+    }
+
+    /** 只占 Wi-Fi 锁，不动 CPU（服务常驻时用） */
+    private fun acquireWifiLockOnly() {
+        if (wifiLock?.isHeld == true) return
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "lanlink:service").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /** 传输期间 CPU 不进深度休眠：部分机型休眠会挂起网络栈，表现为"过一会儿就断" */

@@ -268,11 +268,15 @@ class MainActivity : AppCompatActivity() {
             duration = 14000L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
+            var frame = 0
             addUpdateListener {
                 b.liquidBg.setPhase(it.animatedValue as Float)
-                b.glassDevice.invalidate()
-                b.glassNet.invalidate()
-                b.glassNav.invalidate()
+                // 背景每帧流动；玻璃面板三帧刷一次，省电又不影响观感
+                if (frame++ % 3 == 0) {
+                    b.glassDevice.invalidate()
+                    b.glassNet.invalidate()
+                    b.glassNav.invalidate()
+                }
             }
             start()
         }
@@ -1057,12 +1061,23 @@ class MainActivity : AppCompatActivity() {
             askInstall(cached)
             return
         }
-        try {
-            downloadingInfo = info
-            UpdateChecker.download(this, info)
-            toast("开始下载 ${info.versionName}，完成后会自动提示安装")
-        } catch (t: Throwable) {
-            toast("下载失败：${t.message ?: "未知错误"}")
+        downloadingInfo = info
+        toast("正在准备下载 ${info.versionName}…")
+        lifecycleScope.launch {
+            // 主地址（GitHub）在国内不一定通，探测放到 IO 线程，别卡界面
+            val url = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    UpdateChecker.pickUrl(info)
+                }
+            } catch (_: Throwable) {
+                info.url
+            }
+            try {
+                UpdateChecker.download(this@MainActivity, info, url)
+                toast("开始下载 ${info.versionName}，完成后会自动提示安装")
+            } catch (t: Throwable) {
+                toast("下载失败：${t.message ?: "未知错误"}")
+            }
         }
     }
 
