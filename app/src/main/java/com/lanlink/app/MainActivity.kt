@@ -246,6 +246,7 @@ class MainActivity : AppCompatActivity() {
     // ---------------- 界面：液态玻璃 + 双页 ----------------
 
     private var curTab = 0
+    private var liquidAnim: ValueAnimator? = null
 
     private fun isNight(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -264,7 +265,7 @@ class MainActivity : AppCompatActivity() {
         b.glassNav.radiusPx = 30f * d
 
         // 色斑缓慢绕圈，玻璃里透出来的颜色跟着流动，这就是"液态"的部分
-        ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
+        liquidAnim = ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
             duration = 14000L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
@@ -1174,6 +1175,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        liquidAnim?.cancel()
+        liquidAnim = null
         super.onDestroy()
         sendPool.shutdown()
         textPool.shutdown()

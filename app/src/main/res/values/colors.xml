@@ -14,4 +14,7 @@
     <color name="state_warn">#B45309</color>
     <color name="state_error">#DC2626</color>
     <color name="avatar_bg">#E0F2F7</color>
+    <!-- 液态玻璃：卡片半透明，让背景色斑透出来 -->
+    <color name="glass_card">#CCFFFFFF</color>
+    <color name="glass_stroke">#66FFFFFF</color>
 </resources>

@@ -14,4 +14,6 @@
     <color name="state_warn">#FBBF24</color>
     <color name="state_error">#F87171</color>
     <color name="avatar_bg">#12303F</color>
+    <color name="glass_card">#CC141A2A</color>
+    <color name="glass_stroke">#33FFFFFF</color>
 </resources>
