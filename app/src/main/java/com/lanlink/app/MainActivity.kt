@@ -16,7 +16,6 @@ import android.system.Os
 import android.system.OsConstants
 import android.os.Build
 import android.os.Bundle
-import android.util.Base64
 import android.widget.LinearLayout
 import android.provider.OpenableColumns
 import android.view.Gravity
@@ -637,11 +636,10 @@ class MainActivity : AppCompatActivity() {
     /** 从对方拉文件：先登记任务再交给原生线程，断线重试会接着写同一个 part */
     private fun startFetch(peer: Peer, name: String, size: Long) {
         val id = LanBus.nextTaskId()
-        val b64 = Base64.encodeToString(name.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         LanBus.upsertTask(Task(id = id, name = name, total = size, incoming = true))
         selectTab(0)
         val rc = try {
-            NativeBridge.nativeFetchFile(peer.ip, peer.port, b64, id)
+            NativeBridge.nativeFetchFile(peer.ip, peer.port, name, id)
         } catch (t: Throwable) {
             -99
         }
@@ -1180,6 +1178,15 @@ class MainActivity : AppCompatActivity() {
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.menu_main, menu)
         return true
+    }
+
+    /** 菜单里直接显示加密是开还是关，省得点进去才知道 */
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        val on = (getSharedPreferences("lanlink_app", MODE_PRIVATE)
+            .getString("crypt_pass", "") ?: "").isNotEmpty()
+        menu.findItem(R.id.action_crypt)?.title =
+            if (on) "传输加密：已开启" else "传输加密：未开启"
+        return super.onPrepareOptionsMenu(menu)
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {

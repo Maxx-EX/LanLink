@@ -811,6 +811,34 @@ static void gen_nonce(uint8_t out[16])
     }
 }
 
+
+/* 名字/文本这类小段落：加密后转 base64（key 为 NULL 时就是普通 base64）。
+ * CTR 不改变长度，因此对端解出来与原字节等长，不会破坏文件名或文本。 */
+static char *enc_b64(const uint8_t *key, const void *data, size_t len)
+{
+    if (!key) return b64_encode((const char *)data, len);
+    if (len == 0) return b64_encode("", 0);
+    uint8_t *tmp = (uint8_t *)malloc(len);
+    if (!tmp) return NULL;
+    memcpy(tmp, data, len);
+    ll_aes256 aes;
+    ll_aes256_init(&aes, key);
+    ll_aes256_ctr_skip(&aes, 0, 0, tmp, len);
+    char *out = b64_encode((const char *)tmp, len);
+    free(tmp);
+    return out;
+}
+
+static uint8_t *dec_b64(const uint8_t *key, const char *b64, size_t *outlen)
+{
+    uint8_t *raw = b64_decode(b64, outlen);
+    if (!raw || !key || !outlen || *outlen == 0) return raw;
+    ll_aes256 aes;
+    ll_aes256_init(&aes, key);
+    ll_aes256_ctr_skip(&aes, 0, 0, raw, *outlen);
+    return raw;
+}
+
 static void derive_conn_key(const uint8_t cnonce[16], const uint8_t snonce[16],
                             uint8_t out[32])
 {
@@ -1275,14 +1303,14 @@ static int recv_file_body(int fd, int out_fd, int64_t start, int64_t size,
 
 #define MAX_TEXT_LEN 65536
 
-static void handle_text(int fd, const char *b64)
+static void handle_text(int fd, const char *b64, const uint8_t *ckey)
 {
     if (strlen(b64) > MAX_TEXT_LEN) {
         send_str(fd, "ERR 12 text-too-long\n");
         return;
     }
     size_t len = 0;
-    uint8_t *data = b64_decode(b64, &len);
+    uint8_t *data = dec_b64(ckey, b64, &len);
     if (!data || len == 0) {
         free(data);
         send_str(fd, "ERR 3 bad-text\n");
@@ -1372,7 +1400,7 @@ static int handle_file(int fd, const char *b64name, int64_t size, const char *ke
                        const uint8_t *ckey)
 {
     size_t nlen = 0;
-    uint8_t *nb = b64_decode(b64name, &nlen);
+    uint8_t *nb = dec_b64(ckey, b64name, &nlen);
     if (!nb) {
         send_str(fd, "ERR 3 bad-name\n");
         return 1;
@@ -1642,7 +1670,7 @@ static int name_is_safe(const char *n)
 }
 
 /* LS <n> / ENT <b64名> <size> <mtime> × n / END */
-static void handle_list(int fd)
+static void handle_list(int fd, const uint8_t *ckey)
 {
     DIR *d = opendir(g_save_dir);
     if (!d) {
@@ -1671,7 +1699,7 @@ static void handle_list(int fd)
         snprintf(p, sizeof(p), "%s/%s", g_save_dir, e->d_name);
         struct stat st;
         if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        char *b64 = b64_encode(e->d_name, strlen(e->d_name));
+        char *b64 = enc_b64(ckey, e->d_name, strlen(e->d_name));
         if (b64) {
             size_t need = strlen(b64) + 96;
             char *out = (char *)malloc(need);
@@ -1693,7 +1721,7 @@ static void handle_list(int fd)
 static void handle_get(int fd, const char *b64name, int64_t off, const uint8_t *ckey)
 {
     size_t nlen = 0;
-    uint8_t *nb = b64_decode(b64name, &nlen);
+    uint8_t *nb = dec_b64(ckey, b64name, &nlen);
     if (!nb || nlen == 0) {
         free(nb);
         send_str(fd, "ERR 4 文件名无效\n");
@@ -1878,7 +1906,7 @@ static void server_conn_loop(int fd)
         idle_ms = 0;
 
         if (strcmp(line, "LIST") == 0) {
-            handle_list(fd);
+            handle_list(fd, encrypted ? ckey : NULL);
         } else if (strncmp(line, "GET ", 4) == 0) {
             char *gsave = NULL;
             char *gb64 = strtok_r(line + 4, " ", &gsave);
@@ -1901,7 +1929,7 @@ static void server_conn_loop(int fd)
             /* 文件名统一 base64，因此不会出现空格导致切分歧义 */
             if (!handle_file(fd, b64name, size, key_s, encrypted ? ckey : NULL)) break;
         } else if (strncmp(line, "TEXT ", 5) == 0) {
-            handle_text(fd, line + 5);
+            handle_text(fd, line + 5, encrypted ? ckey : NULL);
         } else if (strcmp(line, "PING") == 0) {
             send_str(fd, "PONG\n");
         } else if (strcmp(line, "QUIT") == 0) {
@@ -2256,10 +2284,13 @@ static int send_text_impl(const char *ip, int port, const char *text, jlong id,
     }
     set_common_sockopt(fd);
 
-    int rc = handshake(fd, NULL, err, errsz);
+    uint8_t ckey[32];
+    memset(ckey, 0, sizeof(ckey));
+    int rc = handshake(fd, ckey, err, errsz);
     if (rc != 0) { close(fd); return rc; }
 
-    char *b64 = b64_encode(text, strlen(text));
+    char *b64 = g_crypt ? enc_b64(ckey, text, strlen(text))
+                        : b64_encode(text, strlen(text));
     if (!b64) { close(fd); return -1; }
     size_t need = strlen(b64) + 8;
     char *line = (char *)malloc(need);
@@ -2297,14 +2328,8 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
     char key[17];
     resume_key3(name, size, mtime, key);
 
-    char *b64name = b64_encode(name, strlen(name));
-    if (!b64name) {
-        snprintf(err, errsz, "内存不足");
-        return -1;
-    }
     uint8_t *buf = (uint8_t *)malloc(IO_CHUNK);
     if (!buf) {
-        free(b64name);
         snprintf(err, errsz, "内存不足");
         return -1;
     }
@@ -2405,9 +2430,20 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
         }
         net_fails = 0;
 
+        /* 文件名也加密：协议里该字段始终是 b64(密文)，加密关闭时就是普通 b64 */
+        char *wirename = g_crypt ? enc_b64(ckey, name, strlen(name))
+                                 : b64_encode(name, strlen(name));
+        if (!wirename) {
+            close(fd);
+            snprintf(err, errsz, "内存不足");
+            rc = -1;
+            break;
+        }
         char head[600];
-        snprintf(head, sizeof(head), "FILE %s %lld %s\n", b64name, (long long)size, key);
-        if (send_str(fd, head) != 0) {
+        snprintf(head, sizeof(head), "FILE %s %lld %s\n", wirename, (long long)size, key);
+        int hsend = send_str(fd, head);
+        free(wirename);
+        if (hsend != 0) {
             snprintf(err, errsz, "发送请求失败");
             close(fd);
             net_fails++;
@@ -2585,7 +2621,6 @@ static int send_file_impl(const char *ip, int port, int file_fd, const char *nam
     }
 
     free(buf);
-    free(b64name);
 
     if (rc == 0) {
         if (size > 0) cb_progress(id, size, size, 0);
@@ -2763,7 +2798,8 @@ static void part_key_of(const char *b64name, char *out, size_t outsz)
 static char *list_dir_impl(const char *ip, int port)
 {
     char err[256] = {0};
-    int fd = open_peer_conn(ip, port, NULL, err, sizeof(err));
+    uint8_t ckey[32];
+    int fd = open_peer_conn(ip, port, ckey, err, sizeof(err));
     if (fd < 0) {
         size_t need = strlen(err) + 8;
         char *o = (char *)malloc(need);
@@ -2801,7 +2837,7 @@ static char *list_dir_impl(const char *ip, int port)
         char *mt = strtok_r(NULL, " ", &sv);
         if (!b64) continue;
         size_t nlen = 0;
-        uint8_t *nb = b64_decode(b64, &nlen);
+        uint8_t *nb = dec_b64(g_crypt ? ckey : NULL, b64, &nlen);
         if (!nb || nlen == 0) {
             free(nb);
             continue;
@@ -2828,11 +2864,11 @@ static char *list_dir_impl(const char *ip, int port)
 typedef struct {
     char ip[64];
     int port;
-    char b64name[1024];
+    char name[1024];
     jlong id;
 } ll_get_req;
 
-static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
+static void fetch_run(const char *ip, int port, const char *name, jlong id)
 {
     char err[256] = {0};
     uint8_t ckey[32];
@@ -2842,8 +2878,16 @@ static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
         return;
     }
 
+    /* 文件名在链路上可能就是密文：本地 part 用它的哈希命名，两端一致即可 */
+    char *wire = g_crypt ? enc_b64(ckey, name, strlen(name))
+                         : b64_encode(name, strlen(name));
+    if (!wire) {
+        close(fd);
+        cb_error(id, 2, "内存不足");
+        return;
+    }
     char key[24];
-    part_key_of(b64name, key, sizeof(key));
+    part_key_of(wire, key, sizeof(key));
     char part[768];
     snprintf(part, sizeof(part), "%s/.llget_%s.part", g_save_dir, key);
 
@@ -2851,14 +2895,15 @@ static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
     struct stat st;
     if (stat(part, &st) == 0 && S_ISREG(st.st_mode)) have = (int64_t)st.st_size;
 
-    size_t need = strlen(b64name) + 40;
+    size_t need = strlen(wire) + 40;
     char *req = (char *)malloc(need);
     if (!req) {
+        free(wire);
         close(fd);
         cb_error(id, 2, "内存不足");
         return;
     }
-    snprintf(req, need, "GET %s %lld\n", b64name, (long long)have);
+    snprintf(req, need, "GET %s %lld\n", wire, (long long)have);
     int s = send_str(fd, req);
     free(req);
     if (s != 0) {
@@ -2987,34 +3032,25 @@ static void fetch_run(const char *ip, int port, const char *b64name, jlong id)
         return;
     }
 
-    size_t nlen = 0;
-    uint8_t *nb = b64_decode(b64name, &nlen);
-    if (!nb || nlen == 0) {
-        free(nb);
-        cb_error(id, 5, "文件名无效");
-        return;
-    }
-    char name[512];
-    size_t cp = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
-    memcpy(name, nb, cp);
-    name[cp] = 0;
-    free(nb);
-    if (!name_is_safe(name)) snprintf(name, sizeof(name), "lanlink_file");
+    char safe[512];
+    snprintf(safe, sizeof(safe), "%s", name_is_safe(name) ? name : "lanlink_file");
 
     char dest[768];
-    unique_path(g_save_dir, name, dest, sizeof(dest));
+    unique_path(g_save_dir, safe, dest, sizeof(dest));
     if (rename(part, dest) != 0) {
+        free(wire);
         cb_error(id, 6, "保存失败");
         return;
     }
+    free(wire);
     cb_progress(id, size, size, 0);
-    cb_received(id, name, dest, size);
+    cb_received(id, safe, dest, size);
 }
 
 static void *get_thread(void *arg)
 {
     ll_get_req *r = (ll_get_req *)arg;
-    fetch_run(r->ip, r->port, r->b64name, r->id);
+    fetch_run(r->ip, r->port, r->name, r->id);
     free(r);
     return NULL;
 }
@@ -3038,29 +3074,29 @@ Java_com_lanlink_app_NativeBridge_nativeListDir(JNIEnv *env, jobject thiz,
 JNIEXPORT jint JNICALL
 Java_com_lanlink_app_NativeBridge_nativeFetchFile(JNIEnv *env, jobject thiz,
                                                   jstring jip, jint port,
-                                                  jstring jb64, jlong id)
+                                                  jstring jname, jlong id)
 {
     (void)thiz;
-    if (!jip || !jb64) return -1;
+    if (!jip || !jname) return -1;
     const char *ip = (*env)->GetStringUTFChars(env, jip, NULL);
-    const char *b64 = (*env)->GetStringUTFChars(env, jb64, NULL);
-    if (!ip || !b64) {
+    const char *nm = (*env)->GetStringUTFChars(env, jname, NULL);
+    if (!ip || !nm) {
         if (ip) (*env)->ReleaseStringUTFChars(env, jip, ip);
-        if (b64) (*env)->ReleaseStringUTFChars(env, jb64, b64);
+        if (nm) (*env)->ReleaseStringUTFChars(env, jname, nm);
         return -1;
     }
     ll_get_req *r = (ll_get_req *)calloc(1, sizeof(ll_get_req));
     if (!r) {
         (*env)->ReleaseStringUTFChars(env, jip, ip);
-        (*env)->ReleaseStringUTFChars(env, jb64, b64);
+        (*env)->ReleaseStringUTFChars(env, jname, nm);
         return -1;
     }
     snprintf(r->ip, sizeof(r->ip), "%s", ip);
-    snprintf(r->b64name, sizeof(r->b64name), "%s", b64);
+    snprintf(r->name, sizeof(r->name), "%s", nm);
     r->port = (int)port;
     r->id = id;
     (*env)->ReleaseStringUTFChars(env, jip, ip);
-    (*env)->ReleaseStringUTFChars(env, jb64, b64);
+    (*env)->ReleaseStringUTFChars(env, jname, nm);
 
     task_register(id);
     pthread_t th;
